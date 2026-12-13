@@ -1,0 +1,8 @@
+project_id = "college-intelligence-platform"
+
+[auth]
+enable_signup = false          # accounts are created only by administrators
+minimum_password_length = 10
+
+[functions.admin-users]
+verify_jwt = false             # the function verifies the token itself with auth.getUser()

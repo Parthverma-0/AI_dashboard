@@ -1,0 +1,132 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<!-- Loaded in an iframe with sandbox="allow-scripts": opaque origin, so no access to the
+     app's storage or session. The policy below blocks every network destination except
+     the self-hosted Python runtime. -->
+<meta http-equiv="Content-Security-Policy"
+  content="default-src 'none'; script-src 'self' 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; worker-src blob:; connect-src 'self'" />
+</head>
+<body>
+<script>
+const MAX_OUTPUT = 20000;
+
+const JS_WORKER = `
+  const post = self.postMessage.bind(self);
+  onmessage = (e) => {
+    const { source, stdin, limit } = e.data;
+    const lines = stdin.split('\\n'); let next = 0, out = '';
+    const write = (...a) => {
+      out += a.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join(' ') + '\\n';
+      if (out.length > limit) throw new Error('Output limit exceeded');
+    };
+    for (const name of ['fetch','XMLHttpRequest','WebSocket','EventSource','importScripts','Worker','indexedDB','caches','BroadcastChannel']) {
+      try { Object.defineProperty(self, name, { value: undefined }); } catch {}
+    }
+    self.console = { log: write, info: write, warn: write, error: write, debug: write };
+    try {
+      new Function('input', 'readLine', source)(stdin, () => lines[next++]);
+      post({ output: out, error: null });
+    } catch (err) {
+      post({ output: out, error: String((err && err.stack) || err) });
+    }
+  };
+  post({ ready: true });
+`;
+
+const PY_WORKER = `
+  const post = self.postMessage.bind(self);
+  let py;
+  const boot = (async () => {
+    const { loadPyodide } = await import('__BASE__pyodide.mjs');
+    py = await loadPyodide({ indexURL: '__BASE__' });
+    post({ ready: true });
+  })().catch((err) => post({ bootError: String(err) }));
+  onmessage = async (e) => {
+    await boot;
+    py.globals.set('_source', e.data.source);
+    py.globals.set('_stdin', e.data.stdin);
+    py.globals.set('_limit', e.data.limit);
+    const result = py.runPython([
+      'import sys, io, traceback',
+      'class _Out(io.StringIO):',
+      '    def write(self, s):',
+      '        if self.tell() + len(s) > _limit: raise RuntimeError("Output limit exceeded")',
+      '        return super().write(s)',
+      '_old = (sys.stdin, sys.stdout, sys.stderr)',
+      '_out = _Out(); _err = None',
+      'sys.stdin = io.StringIO(_stdin); sys.stdout = _out; sys.stderr = _out',
+      'try:',
+      '    exec(compile(_source, "solution.py", "exec"), {"__name__": "__main__"})',
+      'except SystemExit:',
+      '    pass',
+      'except BaseException:',
+      '    _err = traceback.format_exc(limit=-3)',
+      'finally:',
+      '    sys.stdin, sys.stdout, sys.stderr = _old',
+      '[_out.getvalue(), _err]',
+    ].join('\\n'));
+    const [output, error] = result.toJs();
+    result.destroy();
+    post({ output, error: error ?? null });
+  };
+`;
+
+const workers = {};
+
+function createWorker(language) {
+  const base = new URL('pyodide/', location.href).href;
+  const code = language === 'python' ? PY_WORKER.replaceAll('__BASE__', base) : JS_WORKER;
+  const worker = new Worker(URL.createObjectURL(new Blob([code], { type: 'text/javascript' })));
+  const ready = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('The language runtime took too long to load')), 90000);
+    worker.onmessage = (e) => {
+      clearTimeout(timer);
+      if (e.data.ready) resolve();
+      else reject(new Error(e.data.bootError || 'Runtime failed to start'));
+    };
+    worker.onerror = (e) => { clearTimeout(timer); reject(new Error(e.message || 'Runtime failed to start')); };
+  });
+  return { worker, ready };
+}
+
+function discard(language) {
+  workers[language]?.worker.terminate();
+  delete workers[language];
+}
+
+async function runOne(language, source, stdin, timeLimit) {
+  // JavaScript gets a fresh worker per test; Python reuses the loaded runtime.
+  if (language === 'javascript') discard(language);
+  const entry = (workers[language] ||= createWorker(language));
+  try { await entry.ready; } catch (err) { discard(language); throw err; }
+  const started = performance.now();
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      discard(language);
+      resolve({ output: '', error: 'Time limit exceeded', ms: timeLimit });
+    }, timeLimit);
+    const done = (result) => { clearTimeout(timer); resolve({ ...result, ms: Math.round(performance.now() - started) }); };
+    entry.worker.onmessage = (e) => done({ output: e.data.output, error: e.data.error });
+    entry.worker.onerror = (e) => { e.preventDefault(); discard(language); done({ output: '', error: e.message || 'Runtime error' }); };
+    entry.worker.postMessage({ source, stdin, limit: MAX_OUTPUT });
+  });
+}
+
+addEventListener('message', async (event) => {
+  if (event.source !== parent) return;
+  const { id, language, source, inputs, timeLimit } = event.data || {};
+  if (!id) return;
+  try {
+    const results = [];
+    for (const stdin of inputs) results.push(await runOne(language, source, stdin, timeLimit));
+    parent.postMessage({ id, results }, '*');
+  } catch (err) {
+    parent.postMessage({ id, failure: String(err.message || err) }, '*');
+  }
+});
+parent.postMessage({ sandboxReady: true }, '*');
+</script>
+</body>
+</html>
